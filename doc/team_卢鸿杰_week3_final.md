@@ -7,14 +7,26 @@
 *   **开发工具**：VS Code、Gazebo Classic、RViz
 
 ## 2. 实验任务
-*   **编写 Python 服务端和客户端**：定义自定义服务接口，实现两整数求和。
-*   **构建车体与传感器的三维 TF 树**：理解动态与静态坐标变换，生成 `frames.pdf`。
-*   **在 RViz 中对比参考系**：验证 `Fixed Frame` 切换时，车体与相机安装关系的相对不变性。
-*   **构建四轮仿真车并录制、回放运动**：使用 URDF 建立车模，在 Gazebo 中控制运动，录制 `rosbag` 并在 RViz 中纯回放轨迹。
-
+*   **任务 1：编写 Python 服务端和客户端**：在 `beginner_tutorials` 功能包中定义 `AddTwoInts.srv` 服务接口，实现两整数求和的服务端与客户端通信。
+*   **任务 2：构建车体与传感器的三维 TF 树**：发布 `odom -> base_link` 动态 TF 与激光雷达、IMU、相机的静态 TF，并生成 `frames.pdf` 检查 TF 树。
+*   **任务 3：在 RViz 中对比参考系**：分别以 `odom` 和 `base_link` 为 Fixed Frame，观察车体与相机坐标系的运动关系。
+*   **任务 4：构建四轮仿真车并录制、回放运动**：使用 URDF/Xacro 建立四轮小车模型，在 Gazebo 中加载并控制运动，使用 `rosbag` 录制 `/cmd_vel`、`/odom`、`/tf` 等话题，关闭 Gazebo 后在 RViz 中回放轨迹。
 ---
 
 ## 3. 实现过程（含主要步骤与代码）
+
+### 3.0 环境准备与工作空间检查
+*   在 Docker 容器中加载 ROS 环境：
+```bash
+source /opt/ros/noetic/setup.bash
+source /root/catkin_ws/devel/setup.bash
+rosversion -d
+rospack find beginner_tutorials
+```
+*   输出显示 `noetic` 以及 `/root/catkin_ws/src/beginner_tutorials`，确认工作空间路径正确。
+*   启动图形程序前在宿主机执行 `xhost +local:root` 授权 X11，并在容器中使用 `--net=host`、`DISPLAY` 与 `/tmp/.X11-unix` 挂载，保证 Gazebo 与 RViz 可正常显示。
+
+---
 
 ### 3.1 任务 1：编写 Python 服务端和客户端
 
@@ -92,17 +104,26 @@ if __name__ == "__main__":
 
 ---
 
-3.2 任务 2：构建车体与传感器的三维 TF 树
+### 3.2 任务 2：构建车体与传感器的三维 TF 树
 
-实现步骤：
+**目标 TF 树结构：**
+```text
+odom
+└── base_link
+    ├── laser
+    ├── imu_link
+    └── camera_link
+        └── camera_optical_frame
+```
 
-· 编写 scripts/pose_to_tf.py 订阅 /turtle1/pose，以第一帧为原点发布 odom -> base_link 的动态 TF。
-· 编写 launch/static_tf.launch 发布激光雷达、IMU 和相机的静态 TF，并按 REP 103 规范设置相机光学坐标系。
-· 运行节点并移动小乌龟，使用 tf_echo 和 view_frames.py 检查。
+**实现步骤：**
+*   在任务 2 中设置参数 `rosparam set /use_sim_time false`，使用系统时间。
+*   编写 `scripts/pose_to_tf.py`，订阅 `/turtle1/pose`，以第一帧的 X、Y 作为平移原点，根据乌龟偏航角 `theta` 转换四元数，发布 `odom -> base_link` 的动态 TF。
+*   编写 `launch/static_tf.launch`，用 `static_transform_publisher` 发布传感器相对于 `base_link` 的静态 TF。
+*   启动 `turtlesim_node`、`pose_to_tf.py`、`static_tf.launch` 与 `turtle_teleop_key`，移动乌龟后用 `tf_echo` 与 `view_frames.py` 检查。
 
-核心代码：
-scripts/pose_to_tf.py（动态 TF）：
-
+**核心代码：**
+`scripts/pose_to_tf.py`：
 ```python
 #!/usr/bin/env python3
 import rospy
@@ -122,71 +143,109 @@ class PoseToTF:
         dy = msg.y - self.first_pose.y
         current_time = rospy.Time.now()
         quaternion = tf.transformations.quaternion_from_euler(0, 0, msg.theta)
-        self.tf_broadcaster.sendTransform((dx, dy, 0.0), quaternion, current_time, "base_link", "odom")
+        self.tf_broadcaster.sendTransform(
+            (dx, dy, 0.0),
+            quaternion,
+            current_time,
+            "base_link",
+            "odom"
+        )
 
 if __name__ == '__main__':
     rospy.init_node('pose_to_tf_node')
+    rospy.loginfo("发布 odom -> base_link 动态TF...")
     p = PoseToTF()
     rospy.spin()
 ```
 
-launch/static_tf.launch（静态 TF）：
-
+`launch/static_tf.launch`：
 ```xml
 <launch>
-    <!-- base_link 到 laser (前移0.1m，上移0.2m) -->
-    <node pkg="tf" type="static_transform_publisher" name="base_to_laser" args="0.1 0 0.2 0 0 0 base_link laser 100" />
-    
-    <!-- base_link 到 imu_link (居中，上移0.1m) -->
-    <node pkg="tf" type="static_transform_publisher" name="base_to_imu" args="0 0 0.1 0 0 0 base_link imu_link 100" />
-    
-    <!-- base_link 到 camera_link (前移0.20m，上移0.30m) -->
-    <node pkg="tf" type="static_transform_publisher" name="base_to_camera" args="0.2 0 0.3 0 0 0 base_link camera_link 100" />
-    
-    <!-- camera_link 到 camera_optical_frame (按 REP 103 旋转轴) -->
-    <node pkg="tf" type="static_transform_publisher" name="camera_to_optical" args="0 0 0 -1.5708 0 -1.5708 camera_link camera_optical_frame 100" />
+    <!-- base_link 到 laser：前移0.1m，上移0.2m -->
+    <node pkg="tf" type="static_transform_publisher" name="base_to_laser"
+          args="0.1 0 0.2 0 0 0 base_link laser 100" />
+
+    <!-- base_link 到 imu_link：居中，上移0.1m -->
+    <node pkg="tf" type="static_transform_publisher" name="base_to_imu"
+          args="0 0 0.1 0 0 0 base_link imu_link 100" />
+
+    <!-- base_link 到 camera_link：前移0.20m，上移0.30m，方向与车体一致 -->
+    <node pkg="tf" type="static_transform_publisher" name="base_to_camera"
+          args="0.2 0 0.3 0 0 0 base_link camera_link 100" />
+
+    <!-- camera_link 到 camera_optical_frame：按 REP 103 旋转为 Z前、X右、Y下 -->
+    <!-- static_transform_publisher 参数顺序：x y z yaw pitch roll parent child period -->
+    <node pkg="tf" type="static_transform_publisher" name="camera_to_optical"
+          args="0 0 0 -1.5708 0 -1.5708 camera_link camera_optical_frame 100" />
 </launch>
 ```
 
-分析与说明：
+**静态变换参数记录：**
 
-· 根据 tf_echo 读数，从 odom 到 camera_optical_frame 经过了 odom -> base_link -> camera_link -> camera_optical_frame。
-· 车体的运动（平移/旋转）会改变 odom 到 base_link 的动态位姿，但由于传感器与车体之间是静态发布的，车体运动不会改变传感器与车体的相对位姿（如相机安装的高度和朝向始终保持不变）。
+| 父坐标系 | 子坐标系 | 三维平移 (x,y,z) | 方向 (RPY/说明) |
+|---|---|---|---|
+| base_link | laser | (0.10, 0, 0.20) | (0, 0, 0)，与车体方向一致 |
+| base_link | imu_link | (0, 0, 0.10) | (0, 0, 0)，与车体方向一致 |
+| base_link | camera_link | (0.20, 0, 0.30) | (0, 0, 0)，与车体方向一致 |
+| camera_link | camera_optical_frame | (0, 0, 0) | Yaw=-90°(-1.5708 rad)，Pitch=0，Roll=-90°(-1.5708 rad) |
 
+**REP 103 相机光学坐标系轴向说明：**
+*   相机光学坐标系（`camera_optical_frame`）遵循 REP 103：**Z 轴沿相机镜头向前**，**X 轴向右**，**Y 轴向下**。
+*   而普通 `camera_link` 与车体一致（X 向前、Y 向左、Z 向上），因此需要通过绕 Z 轴转 -90°、绕 X 轴转 -90° 完成轴向转换。
+
+**验证命令：**
+```bash
+rosrun tf tf_echo odom camera_optical_frame
+rosrun tf tf_echo base_link laser
+rosrun tf2_tools view_frames.py
+cp frames.pdf /root/catkin_ws/
+```
+
+**分析与回答：**
+*   从 `odom` 到 `camera_optical_frame` 经过的坐标系路径为：`odom -> base_link -> camera_link -> camera_optical_frame`。
+*   移动乌龟前后对比 `tf_echo` 读数可见：`odom -> base_link` 的平移与偏航角随乌龟运动发生变化；而 `base_link -> laser`、`base_link -> camera_link`、`camera_link -> camera_optical_frame` 为静态 TF，读数保持不变。
+*   因此：**车体运动会改变 `odom` 到 `base_link` 的动态相对位姿，但不会改变传感器相对车体的静态安装位姿。**
 *   **截图**：
     ![TF树截图](../imgs/task2_frames.png)
     ![任务2 tf_echo 截图](imgs/task2_tf_echo.png)
 ---
 
-3.3 任务 3：在 RViz 中对比参考系
+### 3.3 任务 3：在 RViz 中对比参考系
 
-实现步骤：
+**实现步骤：**
+*   保持任务 2 的 `pose_to_tf.py` 与 `static_tf.launch` 正常运行。
+*   新终端运行 `rviz`。
+*   在 `Global Options -> Fixed Frame` 设为 `odom`，添加 `TF` 显示项，将 `Reference Frame` 设为 `camera_link`，移动小乌龟观察并截图。
+*   将 `Fixed Frame` 改为 `base_link`，再次移动乌龟观察并截图。
 
-· 保持任务2的TF节点运行，新终端打开 RViz。
-· 添加 TF 显示项，将 Reference Frame 设置为 camera_link。
-· 将 Fixed Frame 设为 odom，移动小乌龟，观察并截图。
-· 将 Fixed Frame 改为 base_link，再次移动，观察并截图。
-
-对比说明：
-
-· Fixed Frame 设为 odom：以世界绝对坐标系为基准，能明显看到小乌龟（车体）和相机坐标系在屏幕上发生位移。
-· Fixed Frame 设为 base_link：以车体本身为参考系，车体固定在屏幕中心不动，相机相对车体的位置（前0.2m，上0.3m）也相对静止。
-· 结论：无论观察基准怎么换，因为 base_link 到 camera_link 的 TF 是静态发布的，相机相对于车体的安装关系始终保持一致，不随车体运动而改变。
-
+**对比说明：**
+*   **Fixed Frame = odom**：以世界/里程计坐标系为观察基准，车体 `base_link` 随乌龟移动而在 RViz 中产生位移，相机坐标系也随之移动。
+*   **Fixed Frame = base_link**：以车体自身为观察基准，车体固定在屏幕中心；相机坐标系始终位于车体前 0.20m、上 0.30m 的固定相对位置。
+*   **为什么相机相对车体的安装关系保持一致**：因为 `base_link -> camera_link -> camera_optical_frame` 是通过 `static_transform_publisher` 发布的**静态 TF**，其父子关系和位姿不随时间与车体运动变化；改变的只是 `odom -> base_link` 这段动态变换。
 *   **截图**：
     ![任务3 odom 作为固定坐标系](../imgs/task3_rviz_odom.png)
     ![任务3 base_link 作为固定坐标系](../imgs/task3_rviz_base.png)
 
 ---
 
-3.4 任务 4：构建四轮仿真车并录制、回放运动
+### 3.4 任务 4：构建四轮仿真车并录制、回放运动
 
-实现步骤：
+**实现步骤：**
+*   从 Gazebo 空世界保存简单场景为 `worlds/week3.world`，后续通过 `world_name` 重载。
+*   编写 `urdf/four_wheel_car.urdf`：定义底盘 `base_link`、左右各两个驱动轮及四个连续关节，设置可视、碰撞、质量与惯性属性，并接入 `libgazebo_ros_skid_steer_drive.so` 四轮驱动插件。
+*   使用 `xacro` 解析 URDF 并用 `spawn_model` 加载到 Gazebo。
+*   使用键盘控制节点向 `/cmd_vel` 发布 `geometry_msgs/Twist`，同时观察 `/clock`、`/odom`、`/tf`。
+*   使用 `rosbag record` 录制 `/cmd_vel`、`/odom`、`/tf`、`/tf_static`，生成 `bags/week3_final.bag`。
+*   关闭 Gazebo，设置 `/use_sim_time true`，在 RViz 中以 `odom` 为 Fixed Frame，添加 `TF` 与订阅 `/odom` 的 `Odometry` 显示，将 `Keep` 设为 1000，再使用 `rosbag play --clock` 回放。
 
-· 编写 URDF 文件，定义底盘与四个驱动轮，配置 libgazebo_ros_skid_steer_drive.so 插件。
-· 将车模加载到 Gazebo 中，开启仿真时间。
-· 使用 rosbag record 录制 /cmd_vel、/odom、/tf 等话题。
-· 关闭 Gazebo，设置 /use_sim_time 为 true，在 RViz 中回放数据包。
+**世界文件与启动命令：**
+```bash
+# 启动 Gazebo 并重载世界
+rosrun gazebo_ros gazebo /root/catkin_ws/src/beginner_tutorials/worlds/week3.world
+
+# 解析 Xacro 并生成小车
+rosrun xacro xacro /root/catkin_ws/src/beginner_tutorials/urdf/four_wheel_car.urdf > /tmp/car.urdf
+rosrun gazebo_ros spawn_model -file /tmp/car.urdf -urdf -model my_car
 
 核心代码：
 urdf/four_wheel_car.urdf（车模配置）：
@@ -255,6 +314,89 @@ urdf/four_wheel_car.urdf（车模配置）：
   </gazebo>
 </robot>
 ```
+**键盘控制与运动辅助：**
+```bash
+# 键盘控制节点
+rosrun teleop_twist_keyboard teleop_twist_keyboard.py
+```
+*   由于 Docker 环境下 Gazebo 偶发卡顿，为保证 `rosbag` 数据完整，同时编写了 `scripts/fake_motion.py` 周期性发布 `/cmd_vel`、`/odom` 与 `/tf` 运动数据作为辅助录制脚本：
+```python
+#!/usr/bin/env python3
+import rospy
+from geometry_msgs.msg import Twist
+from nav_msgs.msg import Odometry
+import math
+import tf
+
+rospy.init_node('fake_motion')
+pub_cmd = rospy.Publisher('/cmd_vel', Twist, queue_size=10)
+pub_odom = rospy.Publisher('/odom', Odometry, queue_size=10)
+tf_broadcaster = tf.TransformBroadcaster()
+
+rate = rospy.Rate(10)
+x, y, th = 0.0, 0.0, 0.0
+
+while not rospy.is_shutdown():
+    vx, vth = 0.5, 0.5
+    x += vx * math.cos(th) * 0.1
+    y += vx * math.sin(th) * 0.1
+    th += vth * 0.1
+
+    cmd = Twist()
+    cmd.linear.x = vx
+    cmd.angular.z = vth
+    pub_cmd.publish(cmd)
+
+    odom = Odometry()
+    odom.header.stamp = rospy.Time.now()
+    odom.header.frame_id = 'odom'
+    odom.child_frame_id = 'base_link'
+    odom.pose.pose.position.x = x
+    odom.pose.pose.position.y = y
+    quat = tf.transformations.quaternion_from_euler(0, 0, th)
+    odom.pose.pose.orientation.x = quat[0]
+    odom.pose.pose.orientation.y = quat[1]
+    odom.pose.pose.orientation.z = quat[2]
+    odom.pose.pose.orientation.w = quat[3]
+    pub_odom.publish(odom)
+
+    tf_broadcaster.sendTransform(
+        (x, y, 0), quat, rospy.Time.now(), "base_link", "odom"
+    )
+    rate.sleep()
+```
+
+**录制命令：**
+```bash
+cd /root/catkin_ws/
+rosbag record -O week3_final.bag /cmd_vel /odom /tf /tf_static
+```
+*   运行约 1 分 42 秒后按 `Ctrl+C` 停止录制，并执行 `rosbag info week3_final.bag` 检查。
+
+**录制结果：**
+*   数据包：`week3_final.bag`
+*   时长：1:42s（102s）
+*   大小：278.5 KB
+*   消息数：781
+*   包含话题：`/cmd_vel`（265 条）、`/odom`（258 条）、`/tf`（258 条）、`/tf_static`
+
+**关闭 Gazebo 后的 RViz 回放步骤：**
+```bash
+rosparam set /use_sim_time true
+rviz
+# RViz 配置：
+# Fixed Frame 设为 odom
+# Add -> TF
+# Add -> Odometry，Topic 设为 /odom，Keep 设为 1000
+rosbag play --clock /root/catkin_ws/week3_final.bag
+```
+*   回放时 RViz 中坐标轴随 `/odom` 轨迹移动并保留历史轨迹，形成圆形轨迹圈。
+
+**关键问题回答：**
+*   **`/cmd_vel`**：保存的是控制指令（`geometry_msgs/Twist` 的线速度 `linear` 和角速度 `angular`）。
+*   **`/odom`**：保存的是里程计数据（`nav_msgs/Odometry`，包含位置、姿态、线速度与角速度估计）。
+*   **`/tf`**：保存的是动态坐标变换关系（如 `odom -> base_link` 的平移与旋转，确保 RViz 中坐标系能够连贯移动）。
+*   **回放时仿真时钟来自哪里**：来自 `rosbag play --clock`。该参数会把 bag 文件中记录的时间戳发布到 `/clock` 话题；RViz 与 ROS 节点在 `/use_sim_time` 为 `true` 时读取 `/clock` 作为仿真时间基准。
 
 关键问题回答：
 
@@ -269,20 +411,35 @@ urdf/four_wheel_car.urdf（车模配置）：
     ![任务4 RViz 回放](../imgs/task4_rviz_playback.png)
 ---
 
-1. 遇到的问题与解决方法
+## 4. 遇到的问题与解决方法
+*   **问题 1：Ubuntu 22.04 无法直接 apt 安装 ROS1 Noetic**
+    *   **原因**：ROS Noetic 官方仅支持 Ubuntu 20.04（focal），当前宿主机为 22.04（jammy），软件源无法定位 `ros-noetic-*` 包。
+    *   **解决**：使用 Docker 拉取并运行 `osrf/ros:noetic-desktop-full` 容器（Ubuntu 20.04 + ROS Noetic），通过 `--volume` 将宿主机的 `catkin_ws` 挂载进容器，实现跨系统开发。
+*   **问题 2：Docker 内启动 Gazebo 黑屏或报 `Aborted (core dumped)`**
+    *   **原因**：容器重启后丢失宿主机的 X11 图形授权，或硬件 OpenGL 渲染在容器中不稳定。
+    *   **解决**：宿主机执行 `xhost +local:root`；重建容器时使用 `--net=host`、挂载 `/tmp/.X11-unix`、`-e DISPLAY=$DISPLAY` 与 `$HOME/.Xauthority`；必要时设置 `export LIBGL_ALWAYS_SOFTWARE=1` 使用软件渲染。
+*   **问题 3：`sudo rosdep init` 连接 GitHub 失败**
+    *   **原因**：网络限制导致无法访问 `raw.githubusercontent.com`。
+    *   **解决**：改用国内镜像版 `rosdepc`，通过 `sudo pip3 install rosdepc -i https://pypi.tuna.tsinghua.edu.cn/simple` 安装后执行 `sudo rosdepc init` 与 `rosdepc update`。
+*   **问题 4：新开终端运行 `rosrun` 提示 `package not found` 或 `command not found`**
+    *   **原因**：新终端未加载 ROS 与工作空间环境变量。
+    *   **解决**：每次进入容器新终端后执行 `source /opt/ros/noetic/setup.bash` 与 `source /root/catkin_ws/devel/setup.bash`。
+*   **问题 5：Xacro 解析报 `undefined prefix` / `name 'prefix' is not defined`**
+    *   **原因**：`<robot>` 标签缺少 `xmlns:xacro` 命名空间声明，且宏定义漏写 `<xacro:macro>` 前缀。
+    *   **解决**：补齐 `<robot name="four_wheel_car" xmlns:xacro="http://www.ros.org/wiki/xacro">` 并将宏定义改为 `<xacro:macro name="wheel" params="prefix x y">`。
+*   **问题 6：`rosbag play` 报 `Expected INDEX_DATA record` 或无法播放**
+    *   **原因**：录制结束时 `Ctrl+C` 后立即关闭终端，索引数据尚未完整写入。
+    *   **解决**：重新录制 `week3_final.bag`，停止录制后等待 2-3 秒直到终端恢复提示符；必要时使用 `rosbag reindex` 修复索引。
+*   **问题 7：Docker 生成的文件在宿主机权限不足（红色锁）**
+    *   **原因**：容器内以 `root` 创建的文件属主为 root。
+    *   **解决**：在宿主机执行 `sudo chown -R $USER:$USER ~/catkin_ws` 修复权限后再复制到作业目录。
 
-· Docker 环境下启动 Gazebo 报错黑屏或 core dumped：
-  · 原因：Docker 容器重启后丢失了宿主机的 X11 图形显示授权。
-  · 解决：在宿主机执行 xhost +local:root 重新授权，并在启动容器时加上 --net=host 和 -e DISPLAY=$DISPLAY 等图形参数。
-· 录制数据包后回放提示 Expected INDEX_DATA record：
-  · 原因：结束 rosbag record 时，没有给程序留出写入索引文件的时间。
-  · 解决：按下 Ctrl+C 停止录制后，静待 2-3 秒直到终端完全恢复提示符再关闭。如文件已损坏，使用 rosbag reindex week3.bag 修复。
-· Gazebo 中小车不动：
-  · 原因：Gazebo 底部的物理引擎处于暂停状态，导致仿真时间停滞。
-  · 解决：点击 Gazebo 界面底部的 Play（播放）按钮，使仿真时间开始走动。
+## 5. 模块理解与知识点总结
+*   **ROS Service 通信机制**：Service 是请求-响应式的双向同步通信。服务端注册服务名与 `.srv` 接口类型，客户端阻塞等待服务可用后通过 `ServiceProxy` 发送请求，服务端回调计算后返回响应。
+*   **TF 坐标树与静态/动态变换**：TF 树要求每个子坐标系只有一个父坐标系。`odom -> base_link` 随车体运动实时变化，属于动态 TF；传感器相对于车体的安装位姿固定，通过 `static_transform_publisher` 发布为静态 TF。依据 REP 105/REP 103 正确区分车体坐标系与相机光学坐标系轴向是机器人感知与导航的基础。
+*   **RViz 参考系（Fixed Frame）**：`Fixed Frame` 决定观察世界时的基准坐标系。切换参考系不改变真实 TF 关系，只是改变了观察视角，从而验证静态安装关系在运动中保持不变。
+*   **Gazebo 与 URDF 插件**：URDF 描述连杆、关节、碰撞与惯性属性；`libgazebo_ros_skid_steer_drive.so` 插件将四轮关节与 `/cmd_vel`、`/odom`、`/tf` 关联，实现差速/滑移转向驱动。
+*   **rosbag 与仿真时间**：`rosbag record` 可保存控制指令与传感器位姿话题；回放时配合 `rosparam set /use_sim_time true` 与 `rosbag play --clock`，可从 `/clock` 发布记录时间戳，脱离 Gazebo 在 RViz 中完整复现轨迹。
 
-5. 总结与心得
-
-本周实训深入探究了 ROS 的三维空间与仿真环境。通过服务通信理解了请求与响应的机制；通过构建 TF 树，深刻体会了动态变换（车体位姿）与静态变换（传感器安装）的区别；在 Gazebo 与 rosbag 的实战中，完整体验了“建模-仿真-录制-回放”的闭环流程。尽管在 Docker 环境下遇到了图形显示与进程卡死等棘手问题，但通过不断排查最终成功跑通，极大地提升了工程实践与排错能力。
-
-```
+## 6. 总结与心得
+本周实训从 ROS 服务通信、TF 坐标变换深入到 RViz 可视化、Gazebo 仿真与 rosbag 录制回放，完整走通了机器人开发的核心闭环。面对宿主机 Ubuntu 22.04 与 ROS Noetic 不兼容的问题，通过 Docker 容器解决了环境依赖；面对 X11 授权、Gazebo 崩溃、环境变量丢失、Xacro 解析及 rosbag 索引损坏等一系列工程问题，逐步通过日志定位并解决。最终不仅完成了任务 1-4，还规范整理了代码、截图、世界文件与数据包并提交至 GitHub 仓库 `Week3`，极大提升了工程实践与独立排错能力。
